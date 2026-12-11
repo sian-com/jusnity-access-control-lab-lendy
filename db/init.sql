@@ -1,12 +1,25 @@
--- 教材用の架空データベース初期化スクリプト（main：意図的に脆弱な構成）
+-- 教材用の架空データベース初期化スクリプト（solution：最小権限・ハッシュ保管・招待制・追記専用監査ログ）
 -- 実在の組織・システム・人物とは関係ありません。氏名・住所・電話番号・メールアドレスはすべて架空です。
 
--- 設定漏れ：アプリ接続ロールがスーパーユーザーになっている
-CREATE ROLE portal_app WITH LOGIN SUPERUSER PASSWORD 'portal_app_demo_pass';
+-- 層3：アプリ接続ロールは非スーパーユーザー。必要な表・列・操作だけを個別に許可する
+CREATE ROLE portal_app WITH
+    LOGIN
+    PASSWORD 'portal_app_demo_pass'
+    NOSUPERUSER
+    NOCREATEDB
+    NOCREATEROLE
+    NOINHERIT
+    NOREPLICATION
+    NOBYPASSRLS;
+
+REVOKE ALL ON DATABASE case_portal FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT CONNECT ON DATABASE case_portal TO portal_app;
+GRANT USAGE ON SCHEMA public TO portal_app;
 
 CREATE TABLE portal_users (
     user_id SERIAL PRIMARY KEY,
-    login_id TEXT NOT NULL UNIQUE,
+    login_id TEXT NOT NULL UNIQUE CHECK (char_length(login_id) BETWEEN 3 AND 64),
     password_salt TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     display_name TEXT NOT NULL,
@@ -23,16 +36,18 @@ INSERT INTO portal_users (user_id, login_id, password_salt, password_hash, displ
     (4, 'agent_charlie', 'salt-charlie', encode(sha256('salt-charlie:demo-charlie-pass'::bytea), 'hex'), '担当者C（架空）', 'agent');
 SELECT setval('portal_users_user_id_seq', 100);
 
+-- セッションはトークンそのものではなく SHA-256 だけを保管し、期限を持たせる
 CREATE TABLE portal_sessions (
-    session_token TEXT PRIMARY KEY,
+    token_sha256 TEXT PRIMARY KEY CHECK (char_length(token_sha256) = 64),
     user_id INTEGER NOT NULL REFERENCES portal_users(user_id),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL
 );
 
--- 招待コード（main では「仕組みはあるが登録時に必須になっていない」）
+-- 層1：招待コードもハッシュで保管。1回限り・期限付き
 CREATE TABLE portal_invitations (
     invite_id SERIAL PRIMARY KEY,
-    invite_code TEXT NOT NULL UNIQUE,
+    code_sha256 TEXT NOT NULL UNIQUE CHECK (char_length(code_sha256) = 64),
     created_by INTEGER NOT NULL REFERENCES portal_users(user_id),
     expires_at TIMESTAMPTZ NOT NULL,
     used_at TIMESTAMPTZ,
@@ -76,13 +91,34 @@ INSERT INTO case_contact_logs (case_id, contacted_on, channel, note) VALUES
     (5, '2026-09-10', 'メール', '【交渉履歴】連絡先変更の申し出（架空）'),
     (6, '2026-09-12', '郵便', '【交渉履歴】担当未割当のまま受付（架空）');
 
--- 監査ログ（main では表だけあり、アプリは何も記録しない）
+-- 層4：監査ログ（アプリは追記だけ。個人情報・パスワード・トークンは入れない）
 CREATE TABLE access_audit_logs (
     log_id BIGSERIAL PRIMARY KEY,
     logged_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     actor_user_id INTEGER,
     event_kind TEXT NOT NULL,
-    target_ref TEXT NOT NULL,
+    target_ref TEXT NOT NULL CHECK (char_length(target_ref) <= 160),
     decision TEXT NOT NULL,
     result_count INTEGER NOT NULL DEFAULT 0
 );
+
+-- 層3：表・列・操作ごとの最小権限
+GRANT SELECT (user_id, login_id, password_salt, password_hash, role, is_active),
+      INSERT (login_id, password_salt, password_hash, display_name, role, is_active),
+      UPDATE (is_active)
+    ON portal_users TO portal_app;
+GRANT USAGE ON SEQUENCE portal_users_user_id_seq TO portal_app;
+
+GRANT SELECT, INSERT, DELETE ON portal_sessions TO portal_app;
+
+GRANT SELECT (invite_id, code_sha256, expires_at, used_at),
+      INSERT (code_sha256, created_by, expires_at),
+      UPDATE (used_at, used_by)
+    ON portal_invitations TO portal_app;
+GRANT USAGE ON SEQUENCE portal_invitations_invite_id_seq TO portal_app;
+
+GRANT SELECT ON portal_cases TO portal_app;
+GRANT SELECT ON case_contact_logs TO portal_app;
+
+GRANT INSERT (actor_user_id, event_kind, target_ref, decision, result_count) ON access_audit_logs TO portal_app;
+GRANT USAGE ON SEQUENCE access_audit_logs_log_id_seq TO portal_app;
